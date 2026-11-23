@@ -1,0 +1,12 @@
+/dist/
+/aizen
+/aizen.exe
+cmd/aizen/aizen
+cmd/aizen/zendan
+cmd/aizen/aizen.exe
+**/.aizen/**
+*.test
+*.out
+coverage.out
+SESSION_CONTEXT.md
+log.md
