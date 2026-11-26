@@ -122,6 +122,10 @@ type tuiModel struct {
 	historyDraft    string
 	lastSubmitted   string
 	lastUserLineIdx int
+
+	// In-flight tool lines for replacing … with completed text.
+	toolLineByCall map[string]int    // toolCallId → lines index
+	toolDetailByCall map[string]string // toolCallId → formatted args detail
 }
 
 func needMCPConnect(rt *runtime.Runtime) bool {
@@ -194,6 +198,8 @@ func newTUI(rt *runtime.Runtime, sess *session.Session, agentID, modelID, workdi
 		lastAssistantIdx:  -1,
 		historyIdx:        -1,
 		lastUserLineIdx:   -1,
+		toolLineByCall:    map[string]int{},
+		toolDetailByCall:  map[string]string{},
 	}
 	if rt != nil && rt.Store != nil && sess != nil && sess.WorkspaceID != "" {
 		m.promptHistory = loadPromptHistory(rt.Store, sess.WorkspaceID)
@@ -809,12 +815,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.rt != nil && m.rt.Store != nil && m.sess != nil {
 			savePromptHistory(m.rt.Store, m.sess.WorkspaceID, m.promptHistory)
 		}
-		m.status = "idle · stop " + msg.reason
+		m.status = formatIdleStatus(msg.reason)
 		if m.streaming.Len() > 0 {
 			m.finalizeAssistantMD(m.streaming.String())
 			m.streaming.Reset()
 		}
-		m.appendLine("stop", "[stop: "+msg.reason+"]")
+		m.appendLine("stop", formatStopLine(msg.reason))
 		m.layoutViewport()
 		return m, nil
 
@@ -1042,21 +1048,38 @@ func (m *tuiModel) handleEvent(ev runtime.Event) tea.Cmd {
 	case runtime.EventToolStarted:
 		m.streamingText = false
 		name, _ := ev.Data["name"].(string)
-		m.appendLine("tool", "▸ "+name+"…")
+		callID, _ := ev.Data["toolCallId"].(string)
+		detail := formatToolArgsDetail(coerceArgsMap(ev.Data["args"]))
+		if callID != "" {
+			m.toolDetailByCall[callID] = detail
+		}
+		m.appendLine("tool", formatToolStartedLine(name, detail))
+		if callID != "" {
+			m.toolLineByCall[callID] = len(m.lines) - 1
+		}
 	case runtime.EventToolCompleted:
 		name, _ := ev.Data["name"].(string)
+		callID, _ := ev.Data["toolCallId"].(string)
 		isErr, _ := ev.Data["isError"].(bool)
-		if isErr {
-			m.appendLine("tool", "▸ "+name+" failed")
+		summary, _ := ev.Data["summary"].(string)
+		detail := m.toolDetailByCall[callID]
+		line := formatToolCompletedLine(name, detail, summary, isErr)
+		if idx, ok := m.toolLineByCall[callID]; ok && idx >= 0 && idx < len(m.lines) {
+			m.lines[idx] = styleToolLine(line)
+			delete(m.toolLineByCall, callID)
+			delete(m.toolDetailByCall, callID)
+			m.refreshViewport()
 		} else {
-			m.appendLine("tool", "▸ "+name+" ok")
+			m.appendLine("tool", line)
 		}
 	case runtime.EventDrainStarted:
 		m.status = "running"
+		m.toolLineByCall = map[string]int{}
+		m.toolDetailByCall = map[string]string{}
 	case runtime.EventDrainCompleted:
 		m.streamingText = false
 		reason, _ := ev.Data["reason"].(string)
-		m.status = "done · " + reason
+		m.status = formatDrainStatus(reason)
 	case runtime.EventPermissionAsk:
 		action, _ := ev.Data["action"].(string)
 		res, _ := ev.Data["resource"].(string)
@@ -1127,6 +1150,10 @@ func (m *tuiModel) finalizeAssistantMD(raw string) {
 	m.refreshViewport()
 }
 
+func styleToolLine(text string) string {
+	return lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("tool      │ " + text)
+}
+
 func (m *tuiModel) appendLine(kind, text string) {
 	var styled string
 	switch kind {
@@ -1140,7 +1167,7 @@ func (m *tuiModel) appendLine(kind, text string) {
 		m.refreshViewport()
 		return
 	case "tool":
-		styled = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("tool      │ " + text)
+		styled = styleToolLine(text)
 	case "perm":
 		styled = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("permit    │ " + text)
 	case "stop":

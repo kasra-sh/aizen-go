@@ -317,9 +317,9 @@ func printTurn(sess *session.Session) {
 		it := hist[i]
 		switch it.Type {
 		case session.ItemToolResult:
-			text := session.TextParts(it.Content)
-			if len(text) > 200 {
-				text = text[:200] + "…"
+			text := collapseSpaces(session.TextParts(it.Content))
+			if len(text) > 400 {
+				text = text[:400] + "…"
 			}
 			errMark := ""
 			if it.IsError {

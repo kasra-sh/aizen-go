@@ -745,17 +745,25 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 	if emitFn == nil {
 		emitFn = r.emit
 	}
+	args := map[string]any{}
 	entry, ok := snap.Lookup(c.Name)
 	if !ok {
-		return r.toolResultItem(c, tool.TextResult("unknown tool", true, CodeUnknownTool)), false, ""
+		item := r.toolResultItem(c, tool.TextResult("unknown tool", true, CodeUnknownTool))
+		r.emitToolLifecycle(emitFn, s.ID, c, args, item)
+		return item, false, ""
 	}
 
-	args, err := tool.ArgsMap(c.Arguments)
+	parsed, err := tool.ArgsMap(c.Arguments)
 	if err != nil {
-		return r.toolResultItem(c, tool.TextResult("invalid args", true, CodeToolInvalidArgs)), false, ""
+		item := r.toolResultItem(c, tool.TextResult("invalid args", true, CodeToolInvalidArgs))
+		r.emitToolLifecycle(emitFn, s.ID, c, args, item)
+		return item, false, ""
 	}
+	args = parsed
 	if err := tool.ValidateArgs(entry.Def.InputSchema, args); err != nil {
-		return r.toolResultItem(c, tool.TextResult(err.Error(), true, CodeToolInvalidArgs)), false, ""
+		item := r.toolResultItem(c, tool.TextResult(err.Error(), true, CodeToolInvalidArgs))
+		r.emitToolLifecycle(emitFn, s.ID, c, args, item)
+		return item, false, ""
 	}
 
 	action := entry.Def.Permission.Action
@@ -785,7 +793,9 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 			s.Lock()
 			s.Overlays = append(s.Overlays, permission.Rule{Action: action, Resource: resource, Effect: permission.EffectDeny})
 			s.Unlock()
-			return r.rejectedAskResult(c, action, resource, args), false, ""
+			item := r.rejectedAskResult(c, action, resource, args)
+			r.emitToolLifecycle(emitFn, s.ID, c, args, item)
+			return item, false, ""
 		case session.AskAlways:
 			s.Lock()
 			s.Overlays = append(s.Overlays, permission.Rule{Action: action, Resource: resource, Effect: permission.EffectAllow})
@@ -794,10 +804,13 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 			// allow once
 		}
 	case permission.EffectDeny:
-		return r.deniedResult(c, action, resource), false, ""
+		item := r.deniedResult(c, action, resource)
+		r.emitToolLifecycle(emitFn, s.ID, c, args, item)
+		return item, false, ""
 	default:
-		// Unknown / invalid effect: fail closed (same as deny).
-		return r.deniedResult(c, action, resource), false, ""
+		item := r.deniedResult(c, action, resource)
+		r.emitToolLifecycle(emitFn, s.ID, c, args, item)
+		return item, false, ""
 	}
 
 	toolData := map[string]any{"name": c.Name, "args": args}
@@ -805,13 +818,15 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 		code := hookCode(err)
 		r.failDrain(s, code, err.Error())
 		emitFn(NewEvent(EventError, s.ID, map[string]any{"code": code, "message": err.Error()}))
+		r.emitToolStarted(emitFn, s.ID, c, args)
+		r.emitToolCompleted(emitFn, s.ID, c, true, collapseToolText(err.Error(), toolSummaryMax))
 		return session.Item{}, false, session.StopError
 	}
 	if v, ok := toolData["args"].(map[string]any); ok {
 		args = v
 	}
 
-	emitFn(NewEvent(EventToolStarted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "name": c.Name}))
+	r.emitToolStarted(emitFn, s.ID, c, args)
 
 	timeout := policy.ToolTimeoutMs
 	if entry.Def.TimeoutMs > 0 {
@@ -857,14 +872,15 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 		item.Reason = reason
 	}
 
+	summary := toolResultSummary(result)
 	if err := r.invokeHooks(ctx, agent, hook.AfterTool, s, 0, map[string]any{"name": c.Name, "result": result}, policy.IgnoreHookErrors); err != nil {
 		code := hookCode(err)
 		r.failDrain(s, code, err.Error())
 		emitFn(NewEvent(EventError, s.ID, map[string]any{"code": code, "message": err.Error()}))
-		emitFn(NewEvent(EventToolCompleted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "isError": result.IsError}))
+		r.emitToolCompleted(emitFn, s.ID, c, true, summary)
 		return item, handoff, session.StopError
 	}
-	emitFn(NewEvent(EventToolCompleted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "isError": result.IsError}))
+	r.emitToolCompleted(emitFn, s.ID, c, result.IsError, summary)
 	return item, handoff, ""
 }
 
