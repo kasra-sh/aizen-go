@@ -234,3 +234,9 @@ func lastAssistantText(s *session.Session) string {
 type ctxKey string
 
 const ctxKeySessionID ctxKey = "sessionID"
+
+// SessionIDFromContext returns the session id attached to a tool execution context.
+func SessionIDFromContext(ctx context.Context) string {
+	s, _ := ctx.Value(ctxKeySessionID).(string)
+	return s
+}
