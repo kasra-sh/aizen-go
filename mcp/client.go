@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kasra-sh/aizen-go/tool"
+	"github.com/kasra-sh/aizen-go/version"
 	"github.com/kasra-sh/aizen-go/zerr"
 )
 
@@ -26,7 +27,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 	params := initializeParams{
 		ProtocolVersion: protocolVersion,
 		Capabilities:    map[string]any{},
-		ClientInfo:      implInfo{Name: "aizen", Version: "0.1"},
+		ClientInfo:      implInfo{Name: "aizen", Version: version.Version},
 	}
 	_, err := c.tr.Call(ctx, "initialize", params)
 	if err != nil {

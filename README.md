@@ -10,6 +10,26 @@ Normative behavior: [`../specs`](../specs).
 github.com/kasra-sh/aizen-go
 ```
 
+Current release: **v0.1.0** (see [`version.Version`](version/version.go); keep the git tag in sync).
+
+### Use as a library
+
+```bash
+go get github.com/kasra-sh/aizen-go@v0.1.0
+```
+
+```go
+import (
+    "github.com/kasra-sh/aizen-go/config"
+    "github.com/kasra-sh/aizen-go/runtime"
+    "github.com/kasra-sh/aizen-go/version"
+)
+
+_ = version.Version // "0.1.0"
+```
+
+Pin a semver tag (`vMAJOR.MINOR.PATCH`). Pre-v1 APIs may change without a major bump; prefer tagged releases over `@latest` / branch tips.
+
 ## Packages
 
 | Package | Role |

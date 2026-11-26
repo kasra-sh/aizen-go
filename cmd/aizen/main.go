@@ -16,6 +16,7 @@ import (
 	"github.com/kasra-sh/aizen-go/session"
 	"github.com/kasra-sh/aizen-go/store"
 	"github.com/kasra-sh/aizen-go/tool/local"
+	"github.com/kasra-sh/aizen-go/version"
 )
 
 func main() {
@@ -28,8 +29,13 @@ func main() {
 	mode := flag.String("mode", "", "initial mode: ask|plan|agent (overrides agent defaultMode)")
 	plain := flag.Bool("plain", false, "use classic line REPL instead of TUI")
 	printConfigDir := flag.Bool("print-config-dir", false, "print resolved absolute Aizen config directory and exit")
+	showVersion := flag.Bool("version", false, "print aizen-go version and exit")
 	flag.Parse()
 
+	if *showVersion {
+		fmt.Println(version.Version)
+		return
+	}
 	if *printConfigDir {
 		fmt.Println(paths.GlobalConfigDir())
 		return
@@ -37,6 +43,7 @@ func main() {
 
 	if *configPath == "" {
 		fmt.Fprintln(os.Stderr, "usage: aizen -config path/to/agent.yaml [-base-url URL] [-workdir DIR] [-plain]")
+		fmt.Fprintln(os.Stderr, "       aizen -version")
 		fmt.Fprintln(os.Stderr, "       aizen -print-config-dir")
 		os.Exit(2)
 	}
