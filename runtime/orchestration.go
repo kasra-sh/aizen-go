@@ -202,6 +202,9 @@ func (r *Runtime) execHandoff(ctx context.Context, _ string, args map[string]any
 	target, _ := r.Doc.Agent(agentID)
 	s.Provider = target.Model.Provider
 	s.ModelID = target.Model.ID
+	// Phase overlays are agent-scoped; drop them on handoff.
+	s.PhaseInstructions = ""
+	s.PhaseParams = nil
 	s.Unlock()
 	r.persistSession(s)
 

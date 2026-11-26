@@ -70,7 +70,7 @@ func TestAskRejectStickyDenySamePath(t *testing.T) {
 		Type: session.PartToolCall, ToolCallID: "tc1", Name: "write",
 		Arguments: map[string]any{"path": "a.txt", "content": "hello"},
 	}
-	item, _, _ := rt.runToolCall(context.Background(), s, ag, policy, snap, call)
+	item, _, _ := rt.runToolCall(context.Background(), s, ag, policy, snap, call, rt.emit)
 	body := session.TextParts(item.Content)
 	if !item.IsError || !strings.Contains(body, "user rejected") {
 		t.Fatalf("first reject item: isError=%v body=%q", item.IsError, body)
@@ -88,7 +88,7 @@ func TestAskRejectStickyDenySamePath(t *testing.T) {
 		Type: session.PartToolCall, ToolCallID: "tc2", Name: "write",
 		Arguments: map[string]any{"path": "a.txt", "content": "again"},
 	}
-	item2, _, _ := rt.runToolCall(context.Background(), s, ag, policy, snap, call2)
+	item2, _, _ := rt.runToolCall(context.Background(), s, ag, policy, snap, call2, rt.emit)
 	if asked {
 		t.Fatal("same path should not re-ask after sticky deny")
 	}
@@ -101,7 +101,7 @@ func TestAskRejectStickyDenySamePath(t *testing.T) {
 		Type: session.PartToolCall, ToolCallID: "tc3", Name: "write",
 		Arguments: map[string]any{"path": "b.txt", "content": "other"},
 	}
-	_, _, _ = rt.runToolCall(context.Background(), s, ag, policy, snap, call3)
+	_, _, _ = rt.runToolCall(context.Background(), s, ag, policy, snap, call3, rt.emit)
 	if !asked {
 		t.Fatal("other path should still ask")
 	}

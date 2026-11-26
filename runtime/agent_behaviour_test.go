@@ -94,7 +94,7 @@ func TestAskRejectShellUsesToolGuidance(t *testing.T) {
 		Type: session.PartToolCall, ToolCallID: "tc1", Name: "shell",
 		Arguments: map[string]any{"command": "pwd"},
 	}
-	item, _, _ := rt.runToolCall(context.Background(), s, ag, policy, snap, call)
+	item, _, _ := rt.runToolCall(context.Background(), s, ag, policy, snap, call, rt.emit)
 	body := session.TextParts(item.Content)
 	if !item.IsError || !strings.Contains(body, "user rejected") {
 		t.Fatalf("shell reject item: isError=%v body=%q", item.IsError, body)

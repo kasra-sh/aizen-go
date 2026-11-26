@@ -227,20 +227,33 @@ func ArgsMap(arguments any) (map[string]any, error) {
 }
 
 // ResourceFromArgs extracts permission resource.
+// ResourceFrom may be a comma-separated list of arg keys; the first non-empty string wins.
 func ResourceFromArgs(spec PermSpec, args map[string]any) string {
 	if spec.ResourceFrom == "" {
 		return "*"
 	}
-	v, ok := args[spec.ResourceFrom]
-	if !ok {
-		return "*"
+	for _, key := range strings.Split(spec.ResourceFrom, ",") {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		v, ok := args[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch t := v.(type) {
+		case string:
+			if t != "" {
+				return t
+			}
+		default:
+			s := fmt.Sprint(t)
+			if s != "" && s != "<nil>" {
+				return s
+			}
+		}
 	}
-	switch t := v.(type) {
-	case string:
-		return t
-	default:
-		return fmt.Sprint(t)
-	}
+	return "*"
 }
 
 // TextResult builds a simple text result.

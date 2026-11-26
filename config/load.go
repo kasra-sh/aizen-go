@@ -45,6 +45,9 @@ func ParseJSON(b []byte) (*Document, error) {
 
 	doc := &Document{}
 	if _, ok := probe["agents"]; ok {
+		if err := validateShape(probe, true); err != nil {
+			return nil, err
+		}
 		if err := json.Unmarshal(b, doc); err != nil {
 			return nil, fmt.Errorf("%s: %w", zerr.CodeInvalidConfig, err)
 		}
@@ -64,6 +67,9 @@ func ParseJSON(b []byte) (*Document, error) {
 		return doc, nil
 	}
 
+	if err := validateShape(probe, false); err != nil {
+		return nil, err
+	}
 	var agent Agent
 	if err := json.Unmarshal(b, &agent); err != nil {
 		return nil, fmt.Errorf("%s: %w", zerr.CodeInvalidConfig, err)

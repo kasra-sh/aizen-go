@@ -171,13 +171,33 @@ func (r *Runtime) Create(agentID string) (*session.Session, error) {
 	policy := config.ResolvePolicy(r.Doc, a)
 	ctx := context.Background()
 	if err := r.invokeHooks(ctx, a, hook.BeforeSession, s, 0, nil, policy.IgnoreHookErrors); err != nil {
-		return nil, NewError(CodeHookError, err.Error(), false)
+		return nil, hookErr(err)
 	}
 	if err := r.enterModeHooks(ctx, a, s, initialMode, policy.IgnoreHookErrors); err != nil {
-		return nil, NewError(CodeHookError, err.Error(), false)
+		return nil, hookErr(err)
 	}
 	r.persistSession(s)
 	return s, nil
+}
+
+func hookErr(err error) *Error {
+	if err == nil {
+		return nil
+	}
+	if e, ok := err.(*Error); ok {
+		return e
+	}
+	if hook.IsUnknown(err) {
+		return NewError(CodeUnknownHook, err.Error(), false)
+	}
+	return NewError(CodeHookError, err.Error(), false)
+}
+
+func hookCode(err error) string {
+	if hook.IsUnknown(err) {
+		return CodeUnknownHook
+	}
+	return CodeHookError
 }
 
 func filepathAbs(p string) (string, error) {
@@ -297,6 +317,7 @@ func (r *Runtime) flushQueue(ctx context.Context, s *session.Session) {
 		s.Unlock()
 		parts, err := r.userMessageParts(s.ID, in)
 		if err != nil {
+			r.recordInputError(s, in, err)
 			continue
 		}
 		s.Lock()
@@ -311,6 +332,24 @@ func (r *Runtime) flushQueue(ctx context.Context, s *session.Session) {
 		r.drain(ctx, s)
 		r.persistSession(s)
 	}
+}
+
+func (r *Runtime) recordInputError(s *session.Session, in session.UserInput, err error) {
+	msg := err.Error()
+	if in.Text != "" {
+		msg = msg + " (input: " + truncateErrText(in.Text) + ")"
+	}
+	r.failDrain(s, CodeInvalidRequest, msg)
+	r.emit(NewEvent(EventError, s.ID, map[string]any{"code": CodeInvalidRequest, "message": msg}))
+	r.persistSession(s)
+}
+
+func truncateErrText(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 120 {
+		return s[:120] + "…"
+	}
+	return s
 }
 
 func (r *Runtime) drain(ctx context.Context, s *session.Session) string {
@@ -341,12 +380,16 @@ func (r *Runtime) drain(ctx context.Context, s *session.Session) string {
 		"agentId": agent.ID, "model": s.ModelID, "provider": s.Provider,
 	}))
 
-	_ = r.invokeHooks(ctx, agent, hook.BeforeDrain, s, 0, nil, policy.IgnoreHookErrors)
-
 	steps := 0
 	reason := session.StopCompleted
 
-	for {
+	if err := r.invokeHooks(ctx, agent, hook.BeforeDrain, s, 0, nil, policy.IgnoreHookErrors); err != nil {
+		r.failDrain(s, hookCode(err), err.Error())
+		r.emit(NewEvent(EventError, s.ID, map[string]any{"code": hookCode(err), "message": err.Error()}))
+		reason = session.StopError
+	}
+
+	for reason == session.StopCompleted {
 		s.Lock()
 		aborting := s.Aborting
 		s.Unlock()
@@ -382,8 +425,15 @@ func (r *Runtime) drain(ctx context.Context, s *session.Session) string {
 	s.LastStopReason = reason
 	s.Unlock()
 
+	if err := r.invokeHooks(ctx, agent, hook.AfterDrain, s, steps, map[string]any{"reason": reason}, policy.IgnoreHookErrors); err != nil {
+		r.failDrain(s, hookCode(err), err.Error())
+		r.emit(NewEvent(EventError, s.ID, map[string]any{"code": hookCode(err), "message": err.Error()}))
+		reason = session.StopError
+		s.Lock()
+		s.LastStopReason = reason
+		s.Unlock()
+	}
 	r.emit(NewEvent(EventDrainCompleted, s.ID, map[string]any{"reason": reason}))
-	_ = r.invokeHooks(ctx, agent, hook.AfterDrain, s, steps, map[string]any{"reason": reason}, policy.IgnoreHookErrors)
 	return reason
 }
 
@@ -405,6 +455,7 @@ func (r *Runtime) deliverSteer(s *session.Session) {
 	for _, in := range pending {
 		parts, err := r.userMessageParts(s.ID, in)
 		if err != nil {
+			r.recordInputError(s, in, err)
 			continue
 		}
 		s.Lock()
@@ -431,9 +482,16 @@ func (r *Runtime) step(ctx context.Context, s *session.Session, agent *config.Ag
 	for k, v := range policy.Params {
 		params[k] = v
 	}
+	s.Lock()
+	for k, v := range s.PhaseParams {
+		params[k] = v
+	}
+	s.Unlock()
 	hookData := map[string]any{"instructions": instructions, "params": params}
 	if err := r.invokeHooks(ctx, agent, hook.BeforeStep, s, stepIndex, hookData, policy.IgnoreHookErrors); err != nil {
-		r.failDrain(s, CodeHookError, err.Error())
+		code := hookCode(err)
+		r.failDrain(s, code, err.Error())
+		r.emit(NewEvent(EventError, s.ID, map[string]any{"code": code, "message": err.Error()}))
 		r.emit(NewEvent(EventStepCompleted, s.ID, map[string]any{"stepIndex": stepIndex, "hadToolCalls": false}))
 		return session.StopError, false
 	}
@@ -515,10 +573,14 @@ func (r *Runtime) step(ctx context.Context, s *session.Session, agent *config.Ag
 			return session.StopAborted, false
 		}
 		ze, ok := err.(*Error)
-		if !ok || !ze.Retryable || attempts >= policy.Retries.MaxAttempts {
-			if !ok {
-				ze = NewError(CodeProviderExhausted, err.Error(), false)
-			} else if attempts >= policy.Retries.MaxAttempts {
+		if !ok {
+			ze = NewError(CodeProviderExhausted, err.Error(), false)
+			r.failDrain(s, ze.Code, ze.Message)
+			r.emit(NewEvent(EventError, s.ID, map[string]any{"code": ze.Code, "message": ze.Message}))
+			return session.StopError, false
+		}
+		if attempts >= policy.Retries.MaxAttempts || !config.ShouldRetry(policy.Retries, ze.Code, ze.Retryable) {
+			if attempts >= policy.Retries.MaxAttempts {
 				ze = NewError(CodeProviderExhausted, ze.Message, false)
 			}
 			r.failDrain(s, ze.Code, ze.Message)
@@ -551,7 +613,12 @@ func (r *Runtime) step(ctx context.Context, s *session.Session, agent *config.Ag
 	calls := session.ToolCalls(msg.Content)
 	if len(calls) == 0 {
 		r.emit(NewEvent(EventStepCompleted, s.ID, map[string]any{"stepIndex": stepIndex, "hadToolCalls": false}))
-		_ = r.invokeHooks(ctx, agent, hook.AfterStep, s, stepIndex, nil, policy.IgnoreHookErrors)
+		if err := r.invokeHooks(ctx, agent, hook.AfterStep, s, stepIndex, nil, policy.IgnoreHookErrors); err != nil {
+			code := hookCode(err)
+			r.failDrain(s, code, err.Error())
+			r.emit(NewEvent(EventError, s.ID, map[string]any{"code": code, "message": err.Error()}))
+			return session.StopError, false
+		}
 		return session.StopCompleted, false
 	}
 
@@ -586,12 +653,12 @@ func (r *Runtime) step(ctx context.Context, s *session.Session, agent *config.Ag
 	results := make([]session.Item, len(ordered))
 	if sequential {
 		for i, c := range ordered {
-			it, ho, stop := r.runToolCall(ctx, s, agent, policy, snap, c)
+			it, ho, stop := r.runToolCall(ctx, s, agent, policy, snap, c, r.emit)
 			results[i] = it
 			if ho {
 				handoffOccurred = true
 				agent, _ = r.Doc.Agent(s.ActiveAgent)
-				policy = config.ResolvePolicy(r.Doc, agent)
+				policy = r.resolveSessionPolicy(s, agent)
 			}
 			if stop != "" {
 				// ask wait handled inside; only abort/error stop step early
@@ -608,19 +675,31 @@ func (r *Runtime) step(ctx context.Context, s *session.Session, agent *config.Ag
 			}
 		}
 	} else {
+		type buffered struct {
+			events []Event
+			item   session.Item
+		}
+		bufs := make([]buffered, len(ordered))
 		var wg sync.WaitGroup
-		var mu sync.Mutex
 		for i, c := range ordered {
 			wg.Add(1)
 			go func(i int, c session.ContentPart) {
 				defer wg.Done()
-				it, _, _ := r.runToolCall(ctx, s, agent, policy, snap, c)
-				mu.Lock()
-				results[i] = it
-				mu.Unlock()
+				var local []Event
+				emitLocal := func(ev Event) {
+					local = append(local, ev)
+				}
+				it, _, _ := r.runToolCall(ctx, s, agent, policy, snap, c, emitLocal)
+				bufs[i] = buffered{events: local, item: it}
 			}(i, c)
 		}
 		wg.Wait()
+		for i := range bufs {
+			for _, ev := range bufs[i].events {
+				r.emit(ev)
+			}
+			results[i] = bufs[i].item
+		}
 	}
 
 	s.Lock()
@@ -641,7 +720,12 @@ func (r *Runtime) step(ctx context.Context, s *session.Session, agent *config.Ag
 	s.Unlock()
 
 	r.emit(NewEvent(EventStepCompleted, s.ID, map[string]any{"stepIndex": stepIndex, "hadToolCalls": true}))
-	_ = r.invokeHooks(ctx, agent, hook.AfterStep, s, stepIndex, nil, policy.IgnoreHookErrors)
+	if err := r.invokeHooks(ctx, agent, hook.AfterStep, s, stepIndex, nil, policy.IgnoreHookErrors); err != nil {
+		code := hookCode(err)
+		r.failDrain(s, code, err.Error())
+		r.emit(NewEvent(EventError, s.ID, map[string]any{"code": code, "message": err.Error()}))
+		return session.StopError, handoffOccurred
+	}
 	return "", handoffOccurred
 }
 
@@ -657,7 +741,10 @@ func orderToolCalls(calls []session.ContentPart) []session.ContentPart {
 	return append(normal, handoffs...)
 }
 
-func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *config.Agent, policy config.ResolvedPolicy, snap tool.Snapshot, c session.ContentPart) (session.Item, bool, string) {
+func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *config.Agent, policy config.ResolvedPolicy, snap tool.Snapshot, c session.ContentPart, emitFn func(Event)) (session.Item, bool, string) {
+	if emitFn == nil {
+		emitFn = r.emit
+	}
 	entry, ok := snap.Lookup(c.Name)
 	if !ok {
 		return r.toolResultItem(c, tool.TextResult("unknown tool", true, CodeUnknownTool)), false, ""
@@ -686,11 +773,11 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 	case permission.EffectAllow:
 		// proceed to execute
 	case permission.EffectAsk:
-		r.emit(NewEvent(EventPermissionAsk, s.ID, map[string]any{
+		emitFn(NewEvent(EventPermissionAsk, s.ID, map[string]any{
 			"action": action, "resource": resource, "toolCallId": c.ToolCallID,
 		}))
 		decision, timedOut := r.waitAsk(ctx, s, policy, action, resource, c.ToolCallID)
-		r.emit(NewEvent(EventPermissionResolved, s.ID, map[string]any{
+		emitFn(NewEvent(EventPermissionResolved, s.ID, map[string]any{
 			"decision": string(decision), "toolCallId": c.ToolCallID, "timedOut": timedOut,
 		}))
 		switch decision {
@@ -715,13 +802,16 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 
 	toolData := map[string]any{"name": c.Name, "args": args}
 	if err := r.invokeHooks(ctx, agent, hook.BeforeTool, s, 0, toolData, policy.IgnoreHookErrors); err != nil {
-		return r.toolResultItem(c, tool.TextResult(err.Error(), true, CodeHookError)), false, ""
+		code := hookCode(err)
+		r.failDrain(s, code, err.Error())
+		emitFn(NewEvent(EventError, s.ID, map[string]any{"code": code, "message": err.Error()}))
+		return session.Item{}, false, session.StopError
 	}
 	if v, ok := toolData["args"].(map[string]any); ok {
 		args = v
 	}
 
-	r.emit(NewEvent(EventToolStarted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "name": c.Name}))
+	emitFn(NewEvent(EventToolStarted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "name": c.Name}))
 
 	timeout := policy.ToolTimeoutMs
 	if entry.Def.TimeoutMs > 0 {
@@ -744,7 +834,11 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 		}()
 		result, err = entry.Run(tctx, c.Name, args)
 		if err != nil {
-			result = tool.TextResult(err.Error(), true, CodeToolPanic)
+			if ze, ok := err.(*Error); ok {
+				result = tool.TextResult(ze.Message, true, ze.Code)
+			} else {
+				result = tool.TextResult(err.Error(), true, CodeToolError)
+			}
 		}
 	}()
 	if tctx.Err() == context.DeadlineExceeded && !result.IsError {
@@ -755,9 +849,6 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 		handoff = true
 	}
 
-	_ = r.invokeHooks(ctx, agent, hook.AfterTool, s, 0, map[string]any{"name": c.Name, "result": result}, policy.IgnoreHookErrors)
-	r.emit(NewEvent(EventToolCompleted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "isError": result.IsError}))
-
 	item := r.toolResultItem(c, result)
 	if handoff {
 		from, to, reason := handoffMeta(result)
@@ -765,6 +856,15 @@ func (r *Runtime) runToolCall(ctx context.Context, s *session.Session, agent *co
 		item.To = to
 		item.Reason = reason
 	}
+
+	if err := r.invokeHooks(ctx, agent, hook.AfterTool, s, 0, map[string]any{"name": c.Name, "result": result}, policy.IgnoreHookErrors); err != nil {
+		code := hookCode(err)
+		r.failDrain(s, code, err.Error())
+		emitFn(NewEvent(EventError, s.ID, map[string]any{"code": code, "message": err.Error()}))
+		emitFn(NewEvent(EventToolCompleted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "isError": result.IsError}))
+		return item, handoff, session.StopError
+	}
+	emitFn(NewEvent(EventToolCompleted, s.ID, map[string]any{"toolCallId": c.ToolCallID, "isError": result.IsError}))
 	return item, handoff, ""
 }
 
@@ -914,6 +1014,7 @@ func (r *Runtime) toolResultItem(c session.ContentPart, res tool.Result) session
 		ToolCallID: c.ToolCallID,
 		Name:       c.Name,
 		IsError:    res.IsError,
+		Code:       res.Code,
 		Content:    parts,
 		CreatedAt:  time.Now().UTC(),
 	}

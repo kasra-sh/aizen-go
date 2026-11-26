@@ -27,10 +27,17 @@ func main() {
 	workDir := flag.String("workdir", "", "working directory for local tools (default: cwd)")
 	mode := flag.String("mode", "", "initial mode: ask|plan|agent (overrides agent defaultMode)")
 	plain := flag.Bool("plain", false, "use classic line REPL instead of TUI")
+	printConfigDir := flag.Bool("print-config-dir", false, "print resolved absolute Aizen config directory and exit")
 	flag.Parse()
+
+	if *printConfigDir {
+		fmt.Println(paths.GlobalConfigDir())
+		return
+	}
 
 	if *configPath == "" {
 		fmt.Fprintln(os.Stderr, "usage: aizen -config path/to/agent.yaml [-base-url URL] [-workdir DIR] [-plain]")
+		fmt.Fprintln(os.Stderr, "       aizen -print-config-dir")
 		os.Exit(2)
 	}
 
@@ -220,11 +227,12 @@ func runPlain(rt *runtime.Runtime, sess *session.Session, agent *config.Agent, a
 	}
 	rt.InitSecrets()
 	rep, err := rt.ConnectMCP(context.Background(), sess.ID)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "mcp: %v\n", err)
-	}
 	for _, line := range rep.Lines() {
 		fmt.Println(line)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mcp: %v\n", err)
+		os.Exit(1)
 	}
 	ctx := context.Background()
 	defer func() {

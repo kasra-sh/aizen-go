@@ -53,6 +53,7 @@ func defaults() ResolvedPolicy {
 			BackoffMs:         500,
 			BackoffMultiplier: 2.0,
 			RetryableCodes:    []string{"rate_limit", "timeout", "unavailable", "overloaded"},
+			Classifier:        RetryClassifierCodes,
 		},
 	}
 }
@@ -169,6 +170,24 @@ func applyRetries(dst *RetriesResolved, src *RetriesConfig) {
 	}
 	if src.RetryableCodes != nil {
 		dst.RetryableCodes = append([]string{}, src.RetryableCodes...)
+	}
+	if src.Classifier != "" {
+		dst.Classifier = src.Classifier
+	}
+}
+
+// ShouldRetry reports whether a provider error should be retried under policy.
+func ShouldRetry(policy RetriesResolved, code string, retryable bool) bool {
+	switch policy.Classifier {
+	case RetryClassifierProvider:
+		return retryable
+	default: // codes
+		for _, c := range policy.RetryableCodes {
+			if c == code {
+				return true
+			}
+		}
+		return false
 	}
 }
 

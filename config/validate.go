@@ -21,6 +21,9 @@ func Validate(d *Document) error {
 	if err := validateRuntimeCompaction(d.Runtime); err != nil {
 		return err
 	}
+	if err := validateCatalogAndProfiles(d); err != nil {
+		return err
+	}
 	if d.Single != nil {
 		if err := validateAgent(d.Single, d); err != nil {
 			return err
@@ -182,6 +185,9 @@ func validateAgent(a *Agent, _ *Document) error {
 		return zerr.New(zerr.CodeInvalidConfig, "maxSteps must be >= 1", false)
 	}
 	if err := validateCompactionMode(a.CompactionMode); err != nil {
+		return err
+	}
+	if err := validateAgentEnums(a); err != nil {
 		return err
 	}
 	for _, p := range a.Permissions {

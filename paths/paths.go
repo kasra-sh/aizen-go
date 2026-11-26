@@ -156,18 +156,26 @@ func RuleRoots(workdir string) []string {
 }
 
 // GlobalConfigDir resolves the user-level aizen config root.
+// Any non-empty AIZEN_CONFIG_DIR is accepted; relative paths resolve against the process cwd.
+// The returned path is absolute when Abs succeeds.
 func GlobalConfigDir() string {
+	var root string
 	if v := os.Getenv(EnvConfigDir); v != "" {
-		return filepath.Clean(v)
+		root = filepath.Clean(v)
+	} else if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		root = filepath.Join(xdg, "aizen")
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			root = filepath.Join(".", ".config", "aizen")
+		} else {
+			root = filepath.Join(home, ".config", "aizen")
+		}
 	}
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "aizen")
+	if abs, err := filepath.Abs(root); err == nil {
+		return abs
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(".", ".config", "aizen")
-	}
-	return filepath.Join(home, ".config", "aizen")
+	return root
 }
 
 // GlobalPlans returns {global}/plans.

@@ -132,12 +132,19 @@ type CompactionConfig struct {
 	MinChars     *int     `json:"minChars,omitempty" yaml:"minChars,omitempty"`
 }
 
+// Retry classifier modes.
+const (
+	RetryClassifierCodes    = "codes"    // retry when error code is in retryableCodes (default)
+	RetryClassifierProvider = "provider" // retry when provider marks Retryable
+)
+
 // RetriesConfig is provider retry policy.
 type RetriesConfig struct {
 	MaxAttempts       *int     `json:"maxAttempts,omitempty" yaml:"maxAttempts,omitempty"`
 	BackoffMs         *int     `json:"backoffMs,omitempty" yaml:"backoffMs,omitempty"`
 	BackoffMultiplier *float64 `json:"backoffMultiplier,omitempty" yaml:"backoffMultiplier,omitempty"`
 	RetryableCodes    []string `json:"retryableCodes,omitempty" yaml:"retryableCodes,omitempty"`
+	Classifier        string   `json:"classifier,omitempty" yaml:"classifier,omitempty"` // codes | provider
 }
 
 // RuntimeConfig is document-level runtime defaults.
@@ -186,6 +193,7 @@ type RetriesResolved struct {
 	BackoffMs         int
 	BackoffMultiplier float64
 	RetryableCodes    []string
+	Classifier        string // codes | provider
 }
 
 // ToolNames returns the agent tool list; nil means empty; special "*" via ToolsIsAll.

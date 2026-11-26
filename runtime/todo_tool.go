@@ -41,13 +41,6 @@ func (r *Runtime) execTodo(ctx context.Context, _ string, args map[string]any) (
 		return tool.TextResult("no session", true, CodeInternal), nil
 	}
 
-	s.Lock()
-	mode := s.Mode
-	s.Unlock()
-	if mode == session.ModePlan && action != "list" {
-		return tool.TextResult("in plan mode only todo list is allowed", true, CodePermissionDenied), nil
-	}
-
 	switch action {
 	case "list":
 		s.Lock()

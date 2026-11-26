@@ -40,8 +40,8 @@ func (r *Runtime) loadAgentSkills(agent *config.Agent) (map[string]*skill.Pack, 
 
 func (r *Runtime) mergeInstructions(s *session.Session, agent *config.Agent, mode string) string {
 	var b strings.Builder
-	b.WriteString(agent.Instructions)
 	s.Lock()
+	phaseInstr := s.PhaseInstructions
 	agentsMD := s.AgentsMD
 	rules := s.RulesText
 	bound := append([]string{}, s.BoundSkills...)
@@ -50,6 +50,12 @@ func (r *Runtime) mergeInstructions(s *session.Session, agent *config.Agent, mod
 		active[k] = v
 	}
 	s.Unlock()
+	if phaseInstr != "" {
+		b.WriteString(phaseInstr)
+	} else {
+		b.WriteString(agent.Instructions)
+		b.WriteString(ModeInstructionSuffix(mode))
+	}
 	if agentsMD != "" {
 		b.WriteString("\n\n[AGENTS.md]\n")
 		b.WriteString(agentsMD)
@@ -58,7 +64,6 @@ func (r *Runtime) mergeInstructions(s *session.Session, agent *config.Agent, mod
 		b.WriteString("\n\n[local rules]\n")
 		b.WriteString(rules)
 	}
-	b.WriteString(ModeInstructionSuffix(mode))
 	wd := s.WorkDir
 	if wd == "" {
 		wd = r.WorkDir
@@ -88,24 +93,54 @@ func applyModeState(s *session.Session, mode string) {
 	mode = NormalizeMode(mode)
 	s.Mode = mode
 	s.ModeRules = ModePermissionRules(mode)
+	s.PhaseInstructions = ""
+	s.PhaseParams = nil
+}
+
+func applyPhaseHookData(s *session.Session, data map[string]any) {
+	if data == nil {
+		return
+	}
+	s.Lock()
+	defer s.Unlock()
+	if v, ok := data["instructions"].(string); ok {
+		s.PhaseInstructions = v
+	}
+	if v, ok := data["params"].(map[string]any); ok {
+		cp := make(map[string]any, len(v))
+		for k, val := range v {
+			cp[k] = val
+		}
+		s.PhaseParams = cp
+	}
 }
 
 func (r *Runtime) enterModeHooks(ctx context.Context, agent *config.Agent, s *session.Session, mode string, ignore bool) error {
 	mode = NormalizeMode(mode)
 	policy := config.ResolvePolicy(r.Doc, agent)
+	params := map[string]any{}
+	for k, v := range policy.Params {
+		params[k] = v
+	}
 	data := map[string]any{
 		"mode":         mode,
 		"instructions": agent.Instructions + ModeInstructionSuffix(mode),
-		"params":       policy.Params,
+		"params":       params,
 	}
+	var err error
 	switch mode {
 	case session.ModePlan:
-		return r.invokeHooks(ctx, agent, hook.BeforePlan, s, 0, data, ignore)
+		err = r.invokeHooks(ctx, agent, hook.BeforePlan, s, 0, data, ignore)
 	case session.ModeAgent:
-		return r.invokeHooks(ctx, agent, hook.BeforeExecution, s, 0, data, ignore)
+		err = r.invokeHooks(ctx, agent, hook.BeforeExecution, s, 0, data, ignore)
 	default:
 		return nil // ask: no phase hook
 	}
+	if err != nil {
+		return err
+	}
+	applyPhaseHookData(s, data)
+	return nil
 }
 
 // SetMode switches ask|plan|agent when idle and fires phase hooks.
@@ -163,16 +198,21 @@ func (r *Runtime) SetMode(ctx context.Context, sessionID, mode string) error {
 		return nil
 	}
 	enter := func(m string) error {
+		params := map[string]any{}
+		for k, v := range policy.Params {
+			params[k] = v
+		}
 		data := map[string]any{
 			"mode":         m,
 			"instructions": agent.Instructions + ModeInstructionSuffix(m),
-			"params":       policy.Params,
+			"params":       params,
 		}
 		switch m {
 		case session.ModePlan:
 			if err := r.invokeHooks(ctx, agent, hook.BeforePlan, s, 0, data, policy.IgnoreHookErrors); err != nil {
 				return err
 			}
+			applyPhaseHookData(s, data)
 			s.Lock()
 			has := sessionHasExistingPlan(s)
 			s.Unlock()
@@ -188,6 +228,7 @@ func (r *Runtime) SetMode(ctx context.Context, sessionID, mode string) error {
 			if err := r.invokeHooks(ctx, agent, hook.BeforeExecution, s, 0, data, policy.IgnoreHookErrors); err != nil {
 				return err
 			}
+			applyPhaseHookData(s, data)
 		}
 		return nil
 	}
@@ -196,13 +237,13 @@ func (r *Runtime) SetMode(ctx context.Context, sessionID, mode string) error {
 		if e, ok := err.(*Error); ok {
 			return e
 		}
-		return NewError(CodeHookError, err.Error(), false)
+		return hookErr(err)
 	}
 	s.Lock()
 	applyModeState(s, mode)
 	s.Unlock()
 	if err := enter(mode); err != nil {
-		return NewError(CodeHookError, err.Error(), false)
+		return hookErr(err)
 	}
 	r.persistSession(s)
 	return nil
@@ -286,12 +327,18 @@ func (r *Runtime) Close(ctx context.Context, sessionID string) error {
 	switch mode {
 	case session.ModePlan:
 		r.finalizePlanBody(s)
-		_ = r.invokeHooks(ctx, agent, hook.AfterPlan, s, 0, map[string]any{"mode": mode}, policy.IgnoreHookErrors)
+		if err := r.invokeHooks(ctx, agent, hook.AfterPlan, s, 0, map[string]any{"mode": mode}, policy.IgnoreHookErrors); err != nil {
+			return hookErr(err)
+		}
 		_ = paths.WritePlan(s.ID, s.PlanMarkdown)
 	case session.ModeAgent, "":
-		_ = r.invokeHooks(ctx, agent, hook.AfterExecution, s, 0, map[string]any{"mode": session.ModeAgent}, policy.IgnoreHookErrors)
+		if err := r.invokeHooks(ctx, agent, hook.AfterExecution, s, 0, map[string]any{"mode": session.ModeAgent}, policy.IgnoreHookErrors); err != nil {
+			return hookErr(err)
+		}
 	}
-	_ = r.invokeHooks(ctx, agent, hook.AfterSession, s, 0, nil, policy.IgnoreHookErrors)
+	if err := r.invokeHooks(ctx, agent, hook.AfterSession, s, 0, nil, policy.IgnoreHookErrors); err != nil {
+		return hookErr(err)
+	}
 
 	r.persistSession(s)
 

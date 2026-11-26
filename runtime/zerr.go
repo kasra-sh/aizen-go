@@ -27,6 +27,7 @@ const (
 	CodePermissionDenied           = zerr.CodePermissionDenied
 	CodeToolTimeout                = zerr.CodeToolTimeout
 	CodeToolPanic                  = zerr.CodeToolPanic
+	CodeToolError                  = zerr.CodeToolError
 	CodeToolInvalidArgs            = zerr.CodeToolInvalidArgs
 	CodeHookError                  = zerr.CodeHookError
 	CodeCompactionFailed           = zerr.CodeCompactionFailed

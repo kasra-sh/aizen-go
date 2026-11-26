@@ -82,6 +82,10 @@ type Session struct {
 	CompactionSummary string
 	CompactionThrough int // exclusive end index covered by CompactionSummary
 
+	// Phase hook overlays (before_plan / before_execution); cleared on mode change.
+	PhaseInstructions string
+	PhaseParams       map[string]any
+
 	LastStopReason string
 	CreatedAt      time.Time
 }

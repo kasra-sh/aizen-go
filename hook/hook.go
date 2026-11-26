@@ -84,3 +84,9 @@ type unknownHookError struct{ name string }
 func (e unknownHookError) Error() string { return "unknown_hook: " + e.name }
 
 func errUnknown(name string) error { return unknownHookError{name: name} }
+
+// IsUnknown reports whether err is an unregistered hook name error.
+func IsUnknown(err error) bool {
+	_, ok := err.(unknownHookError)
+	return ok
+}

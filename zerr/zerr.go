@@ -36,6 +36,7 @@ const (
 	CodePermissionDenied           = "permission_denied"
 	CodeToolTimeout                = "tool_timeout"
 	CodeToolPanic                  = "tool_panic"
+	CodeToolError                  = "tool_error"
 	CodeToolInvalidArgs            = "tool_invalid_args"
 	CodeHookError                  = "hook_error"
 	CodeCompactionFailed           = "compaction_failed"

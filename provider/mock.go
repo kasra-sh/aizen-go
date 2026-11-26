@@ -14,6 +14,7 @@ type ScriptEntry struct {
 	Message      *session.Item `json:"message"`
 	FinishReason string        `json:"finishReason"`
 	Error        *zerr.Error   `json:"error"`
+	DelayMs      int           `json:"delayMs,omitempty"` // hold before returning (steer tests)
 }
 
 // Mock is a scripted provider for conformance.
@@ -52,24 +53,33 @@ func (m *Mock) Capabilities() Capabilities {
 
 func (m *Mock) Complete(ctx context.Context, req Request, onEvent StreamHandler) (Response, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	m.Calls = append(m.Calls, req)
 
 	var entry ScriptEntry
 	if script, ok := m.byAgent[req.AgentID]; ok && len(script) > 0 {
 		i := m.agentIdx[req.AgentID]
 		if i >= len(script) {
+			m.mu.Unlock()
 			return Response{}, zerr.New(zerr.CodeInternal, "mock script exhausted for agent "+req.AgentID, false)
 		}
 		entry = script[i]
 		m.agentIdx[req.AgentID] = i + 1
 	} else {
 		if m.idx >= len(m.scripts) {
+			m.mu.Unlock()
 			return Response{}, zerr.New(zerr.CodeInternal, "mock script exhausted", false)
 		}
 		entry = m.scripts[m.idx]
 		m.idx++
+	}
+	m.mu.Unlock()
+
+	if entry.DelayMs > 0 {
+		select {
+		case <-ctx.Done():
+			return Response{}, ctx.Err()
+		case <-time.After(time.Duration(entry.DelayMs) * time.Millisecond):
+		}
 	}
 
 	if entry.Error != nil {

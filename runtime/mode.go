@@ -62,8 +62,9 @@ func ModeInstructionSuffix(mode string) string {
 		return "\n\n[mode: ask] Answer using read-only tools only. Do not propose file edits or shell mutations."
 	case session.ModePlan:
 		return "\n\n[mode: plan] Produce a concrete plan. You may inspect the repo. Do not edit files. " +
-			"The plan MUST end with a ## Todos checklist using lines like `- [ ] id: short-id — description` " +
-			"(YAML frontmatter todos are also accepted and will be normalized). At least one todo is required before execution."
+			"The plan SHOULD end with a ## Todos checklist using lines like `- [ ] id: short-id — description` " +
+			"(YAML frontmatter todos are also accepted and will be normalized). " +
+			"Leaving plan with zero todos abandons the plan buffer; with todos present they are committed."
 	default:
 		return "\n\n[mode: agent] You may use tools and edit files when they help; await approval for shell/edits. " +
 			"Prefer answering in chat when tools are unnecessary (greetings, clarifications, or content the user can read in-reply). " +

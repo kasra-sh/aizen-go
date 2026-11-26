@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kasra-sh/aizen-go/config"
+	"github.com/kasra-sh/aizen-go/hook"
 	"github.com/kasra-sh/aizen-go/provider"
 	"github.com/kasra-sh/aizen-go/runtime"
 	"github.com/kasra-sh/aizen-go/session"
@@ -33,10 +35,18 @@ type Fixtures struct {
 	Document             json.RawMessage                   `json:"document"`
 	SessionAgentID       string                            `json:"sessionAgentId"`
 	Tools                []MockTool                        `json:"tools"`
+	Hooks                map[string]string                 `json:"hooks"` // name → behavior: "ok" | "fail"
 	ProviderScript       []provider.ScriptEntry            `json:"providerScript"`
 	ChildProviderScripts map[string][]provider.ScriptEntry `json:"childProviderScripts"`
 	AskDecisions         []string                          `json:"askDecisions"`
 	AskAutoTimeout       bool                              `json:"askAutoTimeout"`
+	Skills               map[string]SkillFixture           `json:"skills"`
+	SeedTranscript       []session.Item                    `json:"seedTranscript"`
+}
+
+type SkillFixture struct {
+	Frontmatter map[string]any `json:"frontmatter"`
+	Body        string         `json:"body"`
 }
 
 type MockTool struct {
@@ -60,8 +70,15 @@ type MockTool struct {
 }
 
 type Action struct {
-	Op   string `json:"op"`
-	Text string `json:"text"`
+	Op            string   `json:"op"`
+	Text          string   `json:"text"`
+	Mode          string   `json:"mode"`
+	Ms            int      `json:"ms"`
+	Filename      string   `json:"filename"`
+	MimeType      string   `json:"mimeType"`
+	Content       string   `json:"content"`
+	AttachmentIDs []string `json:"attachmentIds"`
+	AttachmentRef string   `json:"attachmentRef"` // bind uploaded id into named slot for later submit
 }
 
 type Expect struct {
@@ -70,6 +87,8 @@ type Expect struct {
 	Events          []string `json:"events"`
 	EventsExact     bool     `json:"eventsExact"`
 	ActiveAgentID   string   `json:"activeAgentId"`
+	Mode            string   `json:"mode"`
+	HookOrder       []string `json:"hookOrder"`
 	ToolResults     []struct {
 		ToolCallID   string `json:"toolCallId"`
 		IsError      *bool  `json:"isError"`
@@ -83,6 +102,11 @@ type Expect struct {
 		Type string `json:"type"`
 		Role string `json:"role"`
 	} `json:"transcript"`
+	UserPartsContain []struct {
+		Type         string `json:"type"`
+		HasAttachment bool  `json:"hasAttachment"`
+	} `json:"userPartsContain"`
+	PlanTodosCount *int `json:"planTodosCount"`
 }
 
 // Dir returns the specs/conformance directory.
@@ -98,7 +122,6 @@ func Dir() (string, error) {
 			return p, nil
 		}
 	}
-	// from module root
 	p := filepath.Join(wd, "..", "specs", "conformance")
 	if st, err := os.Stat(p); err == nil && st.IsDir() {
 		return p, nil
@@ -138,12 +161,26 @@ func LoadAll() ([]Vector, error) {
 func RunVector(t *testing.T, v Vector) {
 	t.Helper()
 
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	wd := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.MkdirAll(wd, 0o755)
+	t.Setenv("AIZEN_CONFIG_DIR", cfgDir)
+
+	if err := writeSkillFixtures(wd, v.Fixtures.Skills); err != nil {
+		t.Fatalf("skills: %v", err)
+	}
+
 	doc, agentID, err := loadDoc(v)
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
 
 	rt := runtime.New(doc)
+	rt.WorkDir = wd
+	rt.ConfigDir = cfgDir
+
 	mock := provider.NewMock(normalizeScript(v.Fixtures.ProviderScript))
 	if len(v.Fixtures.ChildProviderScripts) > 0 {
 		children := map[string][]provider.ScriptEntry{}
@@ -157,6 +194,10 @@ func RunVector(t *testing.T, v Vector) {
 	for _, mt := range v.Fixtures.Tools {
 		registerMockTool(rt, mt)
 	}
+
+	var hookOrder []string
+	var hookMu sync.Mutex
+	registerFixtureHooks(rt, v.Fixtures.Hooks, &hookOrder, &hookMu)
 
 	var askMu sync.Mutex
 	askIdx := 0
@@ -181,24 +222,94 @@ func RunVector(t *testing.T, v Vector) {
 		t.Fatalf("create: %v", err)
 	}
 
+	if len(v.Fixtures.SeedTranscript) > 0 {
+		sess.Lock()
+		for _, it := range v.Fixtures.SeedTranscript {
+			if it.Type == "" {
+				it.Type = session.ItemMessage
+			}
+			if it.CreatedAt.IsZero() {
+				it.CreatedAt = time.Now().UTC()
+			}
+			sess.AppendItem(it)
+		}
+		sess.Unlock()
+	}
+
 	ctx := context.Background()
 	var lastReason string
+	attachmentSlots := map[string]string{}
+	var asyncWG sync.WaitGroup
+	var asyncErr error
+	var asyncMu sync.Mutex
+
 	for _, a := range v.Actions {
 		switch a.Op {
 		case "submit":
-			lastReason, err = rt.Submit(ctx, sess.ID, session.UserInput{Text: a.Text})
+			in := session.UserInput{Text: a.Text, AttachmentIDs: resolveAttachmentIDs(a, attachmentSlots)}
+			lastReason, err = rt.Submit(ctx, sess.ID, in)
 			if err != nil {
 				t.Fatalf("submit: %v", err)
 			}
+		case "submitAsync":
+			asyncWG.Add(1)
+			in := session.UserInput{Text: a.Text, AttachmentIDs: resolveAttachmentIDs(a, attachmentSlots)}
+			go func() {
+				defer asyncWG.Done()
+				reason, e := rt.Submit(ctx, sess.ID, in)
+				asyncMu.Lock()
+				lastReason = reason
+				if e != nil {
+					asyncErr = e
+				}
+				asyncMu.Unlock()
+			}()
 		case "steer":
 			lastReason, err = rt.Steer(ctx, sess.ID, session.UserInput{Text: a.Text})
 			if err != nil {
 				t.Fatalf("steer: %v", err)
 			}
+		case "awaitDrain":
+			asyncWG.Wait()
+			asyncMu.Lock()
+			e := asyncErr
+			asyncMu.Unlock()
+			if e != nil {
+				t.Fatalf("submitAsync: %v", e)
+			}
+		case "sleep":
+			ms := a.Ms
+			if ms <= 0 {
+				ms = 50
+			}
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		case "setMode":
+			if err := rt.SetMode(ctx, sess.ID, a.Mode); err != nil {
+				t.Fatalf("setMode: %v", err)
+			}
+		case "upload":
+			mime := a.MimeType
+			if mime == "" {
+				mime = "text/plain"
+			}
+			name := a.Filename
+			if name == "" {
+				name = "file.txt"
+			}
+			meta, err := rt.Upload(sess.ID, name, mime, bytes.NewReader([]byte(a.Content)))
+			if err != nil {
+				t.Fatalf("upload: %v", err)
+			}
+			ref := a.AttachmentRef
+			if ref == "" {
+				ref = "att"
+			}
+			attachmentSlots[ref] = meta.ID
 		default:
 			t.Fatalf("unknown op %s", a.Op)
 		}
 	}
+	asyncWG.Wait()
 
 	if v.Expect.DrainReason != "" && lastReason != v.Expect.DrainReason {
 		t.Fatalf("drainReason: got %q want %q", lastReason, v.Expect.DrainReason)
@@ -246,6 +357,25 @@ func RunVector(t *testing.T, v Vector) {
 	if v.Expect.ActiveAgentID != "" && sess.ActiveAgent != v.Expect.ActiveAgentID {
 		t.Fatalf("activeAgentId: got %q want %q", sess.ActiveAgent, v.Expect.ActiveAgentID)
 	}
+	if v.Expect.Mode != "" && sess.Mode != v.Expect.Mode {
+		t.Fatalf("mode: got %q want %q", sess.Mode, v.Expect.Mode)
+	}
+	if len(v.Expect.HookOrder) > 0 {
+		hookMu.Lock()
+		got := append([]string{}, hookOrder...)
+		hookMu.Unlock()
+		if !equalStrings(got, v.Expect.HookOrder) {
+			t.Fatalf("hookOrder: got %v want %v", got, v.Expect.HookOrder)
+		}
+	}
+	if v.Expect.PlanTodosCount != nil {
+		sess.Lock()
+		n := len(sess.PlanTodos)
+		sess.Unlock()
+		if n != *v.Expect.PlanTodosCount {
+			t.Fatalf("planTodosCount: got %d want %d", n, *v.Expect.PlanTodosCount)
+		}
+	}
 
 	for _, tr := range v.Expect.ToolResults {
 		found := false
@@ -280,6 +410,108 @@ func RunVector(t *testing.T, v Vector) {
 			}
 		}
 	}
+
+	if len(v.Expect.UserPartsContain) > 0 {
+		var user *session.Item
+		for i := range hist {
+			if hist[i].Type == session.ItemMessage && hist[i].Role == session.RoleUser {
+				user = &hist[i]
+				break
+			}
+		}
+		if user == nil {
+			t.Fatal("userPartsContain: no user message")
+		}
+		for _, exp := range v.Expect.UserPartsContain {
+			found := false
+			for _, p := range user.Content {
+				if p.Type != exp.Type {
+					continue
+				}
+				if exp.HasAttachment && p.AttachmentID == "" {
+					continue
+				}
+				found = true
+				break
+			}
+			if !found {
+				t.Fatalf("userPartsContain: missing part type=%s hasAttachment=%v in %#v", exp.Type, exp.HasAttachment, user.Content)
+			}
+		}
+	}
+}
+
+func resolveAttachmentIDs(a Action, slots map[string]string) []string {
+	if len(a.AttachmentIDs) > 0 {
+		out := make([]string, len(a.AttachmentIDs))
+		for i, id := range a.AttachmentIDs {
+			if v, ok := slots[id]; ok {
+				out[i] = v
+			} else {
+				out[i] = id
+			}
+		}
+		return out
+	}
+	if a.AttachmentRef != "" {
+		if v, ok := slots[a.AttachmentRef]; ok {
+			return []string{v}
+		}
+	}
+	return nil
+}
+
+func writeSkillFixtures(workdir string, skills map[string]SkillFixture) error {
+	if len(skills) == 0 {
+		return nil
+	}
+	root := filepath.Join(workdir, ".aizen", "skills")
+	for id, sk := range skills {
+		dir := filepath.Join(root, id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		var fm strings.Builder
+		fm.WriteString("---\n")
+		name, _ := sk.Frontmatter["name"].(string)
+		if name == "" {
+			name = id
+		}
+		fm.WriteString("name: " + name + "\n")
+		if d, ok := sk.Frontmatter["description"].(string); ok {
+			fm.WriteString("description: " + d + "\n")
+		}
+		if a, ok := sk.Frontmatter["always"].(bool); ok {
+			fm.WriteString(fmt.Sprintf("always: %v\n", a))
+		}
+		if a, ok := sk.Frontmatter["autoInvoke"].(bool); ok {
+			fm.WriteString(fmt.Sprintf("autoInvoke: %v\n", a))
+		}
+		fm.WriteString("---\n\n")
+		fm.WriteString(sk.Body)
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(fm.String()), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func registerFixtureHooks(rt *runtime.Runtime, hooks map[string]string, order *[]string, mu *sync.Mutex) {
+	if len(hooks) == 0 {
+		return
+	}
+	for name, behavior := range hooks {
+		n, b := name, behavior
+		rt.Hooks.Register(n, func(ctx context.Context, hc hook.Context) error {
+			mu.Lock()
+			*order = append(*order, hc.Point)
+			mu.Unlock()
+			if b == "fail" {
+				return fmt.Errorf("hook failed: %s", n)
+			}
+			return nil
+		})
+	}
 }
 
 func loadDoc(v Vector) (*config.Document, string, error) {
@@ -293,6 +525,9 @@ func loadDoc(v Vector) (*config.Document, string, error) {
 			for k := range doc.Agents {
 				id = k
 				break
+			}
+			if doc.Single != nil {
+				id = doc.Single.ID
 			}
 		}
 		return doc, id, nil

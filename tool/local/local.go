@@ -127,10 +127,9 @@ func Register(reg *tool.Registry, opts Options) error {
 				"pattern": map[string]any{"type": "string"},
 				"path":    map[string]any{"type": "string"},
 			},
-			"required":             []any{"pattern"},
 			"additionalProperties": false,
 		},
-		Permission: tool.PermSpec{Action: "grep", ResourceFrom: "pattern"},
+		Permission: tool.PermSpec{Action: "grep", ResourceFrom: "pattern,path"},
 	}, func(ctx context.Context, _ string, args map[string]any) (tool.Result, error) {
 		pattern, _ := args["pattern"].(string)
 		sub, _ := args["path"].(string)

@@ -57,6 +57,7 @@ type (
 type tuiModel struct {
 	rt         *runtime.Runtime
 	sess       *session.Session
+	mcpFailErr error
 	agent      string
 	model      string
 	workdir    string
@@ -492,14 +493,18 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case mcpDoneMsg:
-		m.mcpReady = true
 		for _, line := range msg.lines {
 			m.appendLine("dim", line)
 		}
 		if msg.err != nil {
+			m.mcpFailErr = msg.err
 			m.appendLine("err", msg.err.Error())
 			m.status = "mcp failed"
-		} else if !m.modelsReady {
+			m.layoutViewport()
+			return m, tea.Quit
+		}
+		m.mcpReady = true
+		if !m.modelsReady {
 			m.status = "refreshing models…"
 		} else if len(msg.lines) == 0 {
 			m.status = "idle"
@@ -1731,6 +1736,9 @@ func runTUI(rt *runtime.Runtime, sess *session.Session, agentID, modelID, workdi
 	rt.CloseMCP()
 	close(evCh)
 	<-done
+	if m.mcpFailErr != nil {
+		return m.mcpFailErr
+	}
 	return err
 }
 
