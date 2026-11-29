@@ -10,7 +10,7 @@ Normative behavior: [`../specs`](../specs).
 github.com/kasra-sh/aizen-go
 ```
 
-Current release: **v0.1.0** (see [`version.Version`](version/version.go); keep the git tag in sync).
+Current release: **v0.2.0** (see [`version.Version`](version/version.go); keep the git tag in sync).
 
 ### Use as a library
 

@@ -20,6 +20,9 @@ providers:
   openrouter:
     baseUrl: https://openrouter.ai/api/v1
     apiKeyEnv: OPENROUTER_API_KEY
+  ollama:
+    baseUrl: http://127.0.0.1:11434/v1
+    apiKeyEnv: ollama
 models:
   - provider: openrouter
     id: google/gemma-4-31b-it:free
@@ -27,6 +30,8 @@ models:
     id: google/gemma-4-26b-a4b-it:free
   - provider: openrouter
     id: particle-ai/particle-1:free
+  - provider: ollama
+    id: lfm3-omni:2b
 model:
   provider: openrouter
   id: google/gemma-4-31b-it:free
